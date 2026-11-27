@@ -1,0 +1,413 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 The mop contributors
+# SPDX-License-Identifier: MIT
+#
+# mop - Manage Old Project.
+# Small helper around git submodules (variants), the inbox and OpenSpec.
+# Run `scripts/mop help` for usage.
+
+# Awk programs are passed in single quotes on purpose.
+# shellcheck disable=SC2016
+
+set -euo pipefail
+
+VARIANTS_DIR="variants"
+INBOX_DIR="inbox"
+VARIANTS_NOTE="knowledge/variants.md"
+VARIANTS_MARKER="<!-- mop:variants-end"
+MOP_CONFIG=".mop/config"
+NAME_RE='^[a-z0-9][a-z0-9._-]*$'
+MIN_NODE="22.20.0"
+
+die() { printf 'mop: %s\n' "$*" >&2; exit 1; }
+info() { printf '%s\n' "$*"; }
+
+repo_root() {
+  git rev-parse --show-toplevel 2>/dev/null || die "not inside a git repository"
+}
+
+ROOT="$(repo_root)"
+cd "$ROOT"
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/mop <command> [args]
+
+Variants (managed project checkouts, one git submodule each):
+  variant add <name> <url> [--branch <branch>]
+                         Add a variant as submodule at variants/<name> and
+                         list it in knowledge/variants.md. Without --branch,
+                         the remote's default branch is used. The first
+                         variant becomes the primary one.
+  variant rename <old> <new>
+                         Move variants/<old> to variants/<new> and update the
+                         variant markers in knowledge/ and openspec/.
+  variant primary [<name>]
+                         Show or set the primary (reference) variant.
+  variant list           List variants with URL, tracked branch and commit.
+  sync [<name>...]       Check out the commits recorded in this repo.
+  update [<name>...]     Move variants to the tip of their tracked branch.
+
+Inbox (raw input artifacts: tickets, logs, dumps, screenshots):
+  inbox new <slug>       Create inbox/<YYYY-MM-DD>-<slug>/ with a README.
+  inbox list             List inbox items.
+
+Other:
+  status                 Variants state plus active OpenSpec changes.
+  doctor                 Check required tools and repository health.
+  openspec [args...]     Run the OpenSpec version pinned in package.json.
+  help                   Show this help.
+EOF
+}
+
+valid_name() {
+  [[ "$1" =~ $NAME_RE ]] || die "invalid name '$1' (use lowercase letters, digits, '.', '_' or '-')"
+}
+
+# Prints "name<TAB>path<TAB>url<TAB>branch" for each submodule under variants/.
+variant_entries() {
+  [[ -f .gitmodules ]] || return 0
+  local key path name url branch
+  git config -f .gitmodules --get-regexp '^submodule\..*\.path$' 2>/dev/null |
+    while read -r key path; do
+      [[ "$path" == "$VARIANTS_DIR"/* ]] || continue
+      name="${key#submodule.}"
+      name="${name%.path}"
+      url="$(git config -f .gitmodules --get "submodule.$name.url" || true)"
+      branch="$(git config -f .gitmodules --get "submodule.$name.branch" || true)"
+      printf '%s\t%s\t%s\t%s\n' "${path#"$VARIANTS_DIR"/}" "$path" "$url" "${branch:-<default>}"
+    done
+}
+
+# Fills the global PATHS array with the variant paths named in "$@" (all if none).
+resolve_paths() {
+  local name known
+  known="$(variant_entries | cut -f1)"
+  PATHS=()
+  if [[ $# -eq 0 ]]; then
+    for name in $known; do PATHS+=("$VARIANTS_DIR/$name"); done
+    return
+  fi
+  for name in "$@"; do
+    valid_name "$name"
+    grep -qx -- "$name" <<<"$known" || die "unknown variant '$name'"
+    PATHS+=("$VARIANTS_DIR/$name")
+  done
+}
+
+variant_known() {
+  variant_entries | cut -f1 | grep -qx -- "$1"
+}
+
+# Default branch of a remote repository (empty if it cannot be determined).
+remote_default_branch() {
+  git ls-remote --symref -- "$1" HEAD 2>/dev/null |
+    awk '$1 == "ref:" { sub("^refs/heads/", "", $2); print $2; exit }'
+}
+
+# Submodule names are stable identifiers in git and survive a rename of the
+# folder, so a new variant may need a different internal name than its folder.
+free_submodule_name() {
+  local base="$1" candidate="$1" n=1 modules
+  modules="$(git rev-parse --git-common-dir)/modules"
+  while git config -f .gitmodules --get "submodule.$candidate.path" >/dev/null 2>&1 ||
+        [[ -e "$modules/$candidate" ]]; do
+    n=$((n + 1))
+    candidate="$base-$n"
+  done
+  printf '%s\n' "$candidate"
+}
+
+cmd_variant_add() {
+  local name="${1:-}" url="${2:-}" branch=""
+  [[ -n "$name" && -n "$url" ]] || die "usage: variant add <name> <url> [--branch <branch>]"
+  shift 2
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --branch|-b) branch="${2:-}"; [[ -n "$branch" ]] || die "--branch needs a value"; shift 2 ;;
+      *) die "unknown option '$1'" ;;
+    esac
+  done
+  valid_name "$name"
+  local path="$VARIANTS_DIR/$name"
+  [[ ! -e "$path" ]] || die "$path already exists"
+  variant_known "$name" && die "variant '$name' already exists"
+
+  if [[ -z "$branch" ]]; then
+    branch="$(remote_default_branch "$url")"
+    [[ -n "$branch" ]] || die "cannot read the default branch of $url; pass --branch"
+    info "Using the remote's default branch '$branch'."
+  fi
+
+  git submodule add --branch "$branch" --name "$(free_submodule_name "$name")" -- "$url" "$path"
+
+  if grep -qF -- "| \`$name\` |" "$VARIANTS_NOTE" 2>/dev/null; then
+    :
+  elif grep -qF -- "$VARIANTS_MARKER" "$VARIANTS_NOTE" 2>/dev/null; then
+    ROW="| \`$name\` | _what this variant is for_ | active |" MARK="$VARIANTS_MARKER" \
+      rewrite "$VARIANTS_NOTE" 'index($0, ENVIRON["MARK"]) == 1 { print ENVIRON["ROW"] } { print }'
+    git add -- "$VARIANTS_NOTE"
+  else
+    info "warn $VARIANTS_NOTE has no variants table marker; add '$name' to it by hand"
+  fi
+
+  local primary
+  primary="$(primary_variant)"
+  if [[ -z "$primary" ]]; then
+    set_primary "$name"
+    primary="$name"
+  fi
+
+  info "Added variant '$name' at $path (primary variant: $primary)."
+  if [[ "$name" == "$primary" ]]; then
+    info "Next: describe the project in knowledge/ (development.md: build and test), then commit."
+  else
+    info "Next: record only what differs from '$primary' in $VARIANTS_NOTE, then commit."
+  fi
+}
+
+primary_variant() {
+  git config -f "$MOP_CONFIG" --get mop.primary 2>/dev/null || true
+}
+
+set_primary() {
+  mkdir -p "$(dirname "$MOP_CONFIG")"
+  git config -f "$MOP_CONFIG" mop.primary "$1"
+  git add -- "$MOP_CONFIG"
+}
+
+# rewrite <file> <awk program>: apply the program to the file in place.
+rewrite() {
+  local file="$1" prog="$2"
+  awk "$prog" "$file" > "$file.mop-tmp" && mv -- "$file.mop-tmp" "$file"
+}
+
+cmd_variant_primary() {
+  if [[ $# -eq 0 ]]; then
+    local p
+    p="$(primary_variant)"
+    [[ -n "$p" ]] || die "no primary variant set; use: variant primary <name>"
+    printf '%s\n' "$p"
+    return
+  fi
+  [[ $# -eq 1 ]] || die "usage: variant primary [<name>]"
+  valid_name "$1"
+  variant_known "$1" || die "unknown variant '$1'"
+  set_primary "$1"
+  info "Primary variant is now '$1'. Knowledge describes it by default; review knowledge/ and $VARIANTS_NOTE."
+}
+
+cmd_variant_rename() {
+  local old="${1:-}" new="${2:-}"
+  [[ -n "$old" && -n "$new" && $# -eq 2 ]] || die "usage: variant rename <old> <new>"
+  valid_name "$old"
+  valid_name "$new"
+  [[ "$old" != "$new" ]] || die "old and new names are the same"
+  variant_known "$old" || die "unknown variant '$old'"
+  variant_known "$new" && die "variant '$new' already exists"
+  local old_path="$VARIANTS_DIR/$old" new_path="$VARIANTS_DIR/$new"
+  [[ ! -e "$new_path" ]] || die "$new_path already exists"
+
+  # git mv updates .gitmodules, the gitlink and the submodule's worktree config.
+  git mv -- "$old_path" "$new_path"
+
+  # Structured variant markers: table row and headings in variants.md,
+  # "- **name:**" lines in knowledge/, "Variants:" lines in openspec/.
+  local f
+  export OLD="$old" NEW="$new"
+  if [[ -f "$VARIANTS_NOTE" ]]; then
+    rewrite "$VARIANTS_NOTE" '{ gsub("`" ENVIRON["OLD"] "`", "`" ENVIRON["NEW"] "`"); print }'
+  fi
+  while IFS= read -r f; do
+    rewrite "$f" '{ gsub("[*][*]" ENVIRON["OLD"] ":[*][*]", "**" ENVIRON["NEW"] ":**"); print }'
+  done < <(git ls-files -- 'knowledge/*.md')
+  while IFS= read -r f; do
+    rewrite "$f" '
+      /^[[:space:]]*Variants:/ {
+        prefix = substr($0, 1, index($0, ":"))
+        n = split(substr($0, index($0, ":") + 1), parts, ",")
+        out = ""
+        for (i = 1; i <= n; i++) {
+          v = parts[i]; gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+          if (v == ENVIRON["OLD"]) v = ENVIRON["NEW"]
+          out = out (i > 1 ? ", " : " ") v
+        }
+        $0 = prefix out
+      }
+      { print }'
+  done < <(git ls-files -- 'openspec/*.md')
+  unset OLD NEW
+  git add -u -- knowledge openspec 2>/dev/null || true
+  [[ "$(primary_variant)" != "$old" ]] || set_primary "$new"
+
+  info "Renamed variant '$old' to '$new' ($new_path)."
+  local refs
+  refs="$(git grep -n -I -w -e "$old" -- openspec knowledge AGENTS.md README.md 2>/dev/null || true)"
+  if [[ -n "$refs" ]]; then
+    info "Other mentions of '$old' that may refer to the variant (review and update):"
+    printf '%s\n' "$refs" | sed 's/^/  /'
+  fi
+  info "Commit the rename. Other clones pick it up with: git pull && scripts/mop sync"
+}
+
+cmd_variant_list() {
+  local name path url branch commit role primary
+  primary="$(primary_variant)"
+  printf '%-20s %-8s %-12s %-10s %s\n' NAME ROLE BRANCH COMMIT URL
+  variant_entries | while IFS=$'\t' read -r name path url branch; do
+    commit="$(git ls-files -s -- "$path" | awk '{print substr($2,1,10)}')"
+    role="-"; [[ "$name" != "$primary" ]] || role="primary"
+    printf '%-20s %-8s %-12s %-10s %s\n' "$name" "$role" "$branch" "${commit:--}" "$url"
+  done
+}
+
+cmd_sync() {
+  resolve_paths "$@"
+  [[ ${#PATHS[@]} -gt 0 ]] || { info "No variants. Add one with: scripts/mop variant add <name> <url>"; return; }
+  git submodule update --init --recursive -- "${PATHS[@]}"
+  # Folders left behind by a rename or removal pulled from another clone.
+  local d known
+  known="$(variant_entries | cut -f1)"
+  for d in "$VARIANTS_DIR"/*/; do
+    [[ -d "$d" ]] || continue
+    d="$(basename "$d")"
+    grep -qx -- "$d" <<<"$known" ||
+      info "warn $VARIANTS_DIR/$d is not a variant any more (renamed or removed?); delete it when you no longer need it"
+  done
+}
+
+cmd_update() {
+  resolve_paths "$@"
+  [[ ${#PATHS[@]} -gt 0 ]] || { info "No variants."; return; }
+  git submodule update --init --remote --recursive -- "${PATHS[@]}"
+  git submodule summary -- "${PATHS[@]}" || true
+  info "Review the changes above. Knowledge in openspec/ and knowledge/ may need a refresh before committing the new pointers."
+}
+
+cmd_inbox_new() {
+  local slug="${1:-}"
+  [[ -n "$slug" ]] || die "usage: inbox new <slug>"
+  valid_name "$slug"
+  local dir
+  dir="$INBOX_DIR/$(date +%Y-%m-%d)-$slug"
+  [[ ! -e "$dir" ]] || die "$dir already exists"
+  mkdir -p "$dir"
+  local tmpl="$INBOX_DIR/_template.md"
+  [[ -f "$tmpl" ]] || die "missing $tmpl"
+  cp "$tmpl" "$dir/README.md"
+  info "Created $dir. Drop the artifacts there and fill in $dir/README.md."
+}
+
+cmd_inbox_list() {
+  local d
+  for d in "$INBOX_DIR"/*/; do
+    [[ -d "$d" ]] || continue
+    printf '%s (%s files)\n' "${d%/}" "$(find "$d" -type f | wc -l | tr -d ' ')"
+  done
+}
+
+openspec_bin() {
+  if [[ -x node_modules/.bin/openspec ]]; then
+    printf '%s\n' "$ROOT/node_modules/.bin/openspec"
+  else
+    die "pinned OpenSpec not installed; run: npm ci"
+  fi
+}
+
+cmd_openspec() {
+  local bin
+  bin="$(openspec_bin)"
+  OPENSPEC_TELEMETRY="${OPENSPEC_TELEMETRY:-0}" "$bin" "$@"
+}
+
+cmd_status() {
+  info "== Variants"
+  local name path url branch state
+  while IFS=$'\t' read -r name path url branch; do
+    if [[ ! -e "$path/.git" ]]; then
+      state="not checked out (run: scripts/mop sync $name)"
+    else
+      state="$(git -C "$path" symbolic-ref -q --short HEAD || echo detached) @ $(git -C "$path" rev-parse --short HEAD)"
+      [[ -z "$(git -C "$path" status --porcelain)" ]] || state="$state, DIRTY"
+      git diff --quiet -- "$path" || state="$state, pointer changed"
+    fi
+    [[ "$name" != "$(primary_variant)" ]] || state="$state  (primary)"
+    printf '  %-20s %s\n' "$name" "$state"
+  done < <(variant_entries)
+  info "== OpenSpec changes"
+  if [[ -x node_modules/.bin/openspec ]]; then
+    cmd_openspec list || true
+  else
+    info "  (run npm ci to enable)"
+  fi
+}
+
+version_ge() {
+  [[ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n1)" == "$2" ]]
+}
+
+cmd_doctor() {
+  local ok=1 v
+  if command -v node >/dev/null; then
+    v="$(node --version)"; v="${v#v}"
+    if version_ge "$v" "$MIN_NODE"; then info "ok   node $v"; else info "FAIL node $v < $MIN_NODE"; ok=0; fi
+  else
+    info "FAIL node not found (need >= $MIN_NODE)"; ok=0
+  fi
+  if [[ -x node_modules/.bin/openspec ]]; then
+    info "ok   openspec $(node_modules/.bin/openspec --version) (pinned)"
+  else
+    info "FAIL pinned openspec missing; run: npm ci"; ok=0
+  fi
+  if command -v openspec >/dev/null && [[ -x node_modules/.bin/openspec ]]; then
+    local g p
+    g="$(openspec --version 2>/dev/null || true)"; p="$(node_modules/.bin/openspec --version)"
+    [[ "$g" == "$p" ]] || info "warn openspec on PATH is $g, project pins $p; prefer scripts/mop openspec or npx openspec"
+  fi
+  local name path url branch
+  while IFS=$'\t' read -r name path url branch; do
+    if [[ -e "$path/.git" ]]; then info "ok   variant $name"; else info "warn variant $name not checked out"; fi
+    grep -qF -- "| \`$name\` |" "$VARIANTS_NOTE" 2>/dev/null || info "warn variant $name not listed in $VARIANTS_NOTE"
+  done < <(variant_entries)
+  local primary
+  primary="$(primary_variant)"
+  if [[ -n "$(variant_entries)" ]]; then
+    if [[ -z "$primary" ]]; then info "warn no primary variant; run: scripts/mop variant primary <name>"
+    elif ! variant_known "$primary"; then info "warn primary variant '$primary' does not exist; run: scripts/mop variant primary <name>"
+    else info "ok   primary variant $primary"; fi
+  fi
+  if [[ -f openspec/config.yaml ]]; then info "ok   openspec/config.yaml"; else info "FAIL openspec/config.yaml missing"; ok=0; fi
+  if [[ $ok -eq 1 ]]; then info "All checks passed."; else die "some checks failed"; fi
+}
+
+main() {
+  local cmd="${1:-help}"
+  [[ $# -gt 0 ]] && shift
+  case "$cmd" in
+    variant)
+      local sub="${1:-}"; [[ $# -gt 0 ]] && shift
+      case "$sub" in
+        add) cmd_variant_add "$@" ;;
+        rename|mv) cmd_variant_rename "$@" ;;
+        primary) cmd_variant_primary "$@" ;;
+        list|ls) cmd_variant_list ;;
+        *) die "usage: variant add|rename|primary|list" ;;
+      esac ;;
+    sync) cmd_sync "$@" ;;
+    update) cmd_update "$@" ;;
+    inbox)
+      local sub="${1:-}"; [[ $# -gt 0 ]] && shift
+      case "$sub" in
+        new) cmd_inbox_new "$@" ;;
+        list|ls) cmd_inbox_list ;;
+        *) die "usage: inbox new|list" ;;
+      esac ;;
+    status) cmd_status ;;
+    doctor) cmd_doctor ;;
+    openspec) cmd_openspec "$@" ;;
+    help|-h|--help) usage ;;
+    *) usage >&2; exit 2 ;;
+  esac
+}
+
+main "$@"

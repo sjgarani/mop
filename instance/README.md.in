@@ -1,0 +1,63 @@
+# {{PROJECT_NAME}} — mop workspace
+
+Maintenance workspace for **{{PROJECT_NAME}}**: small changes and bug fixes
+done by people and AI agents with a reviewed plan, and the project knowledge
+kept in [OpenSpec](https://github.com/Fission-AI/OpenSpec).
+
+Created from the mop template, version {{MOP_VERSION}}.
+
+> **Confidentiality.** This repository references the managed project and holds
+> knowledge derived from it. Keep it private unless the managed project is
+> public and you may publish all of it.
+
+## Variants
+
+| Variant | Repository | Tracked branch |
+|---|---|---|
+| `{{VARIANT}}` | {{URL}} | `{{BRANCH}}` |
+
+`scripts/mop variant list` shows the current list. Each variant is a git
+submodule under `variants/`. `{{VARIANT}}` is the primary variant: the shared
+knowledge describes it, and `knowledge/variants.md` records only what the other
+variants do differently.
+
+## Getting started
+
+Requirements: git, bash, Node.js ≥ 22.20, or the dev container in
+`.devcontainer/`.
+
+```sh
+git clone --recurse-submodules <this-repository-url>
+cd <folder>
+npm ci
+scripts/mop doctor
+```
+
+## Daily use
+
+```sh
+scripts/mop inbox new <slug>                          # drop tickets, logs, dumps
+scripts/mop status                                    # variants + open changes
+scripts/mop variant add <name> <url> [--branch <b>]   # another branch, fork or repo
+scripts/mop variant rename <old> <new>
+scripts/mop variant primary [<name>]
+scripts/mop sync | update [<name>...]
+```
+
+Ask your agent to run the skills:
+
+| Skill | Use |
+|---|---|
+| `mop-learn` | Document an area of the code (specs + notes) |
+| `mop-intake` | Turn an inbox item into an OpenSpec change |
+| `openspec-apply-change` | Implement the approved change in a variant |
+| `mop-port` | Carry the fix to the other variants |
+| `mop-close` | Archive, update knowledge, move submodule pointers |
+
+Rules for agents: [AGENTS.md](AGENTS.md). Process: [docs/workflow.md](docs/workflow.md).
+
+## Licensing
+
+Content you add here (specs, knowledge, inbox items) belongs to you or to the
+managed project's owner. Files that came from mop and OpenSpec are MIT-licensed;
+see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [REUSE.toml](REUSE.toml).

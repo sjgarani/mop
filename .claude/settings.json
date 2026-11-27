@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "env": {
+    "OPENSPEC_TELEMETRY": "0"
+  },
+  "permissions": {
+    "allow": [
+      "Bash(scripts/mop status)",
+      "Bash(scripts/mop doctor)",
+      "Bash(scripts/mop variant list)",
+      "Bash(scripts/mop inbox list)",
+      "Bash(scripts/mop openspec list:*)",
+      "Bash(scripts/mop openspec show:*)",
+      "Bash(scripts/mop openspec status:*)",
+      "Bash(scripts/mop openspec validate:*)",
+      "Bash(npx openspec list:*)",
+      "Bash(npx openspec show:*)",
+      "Bash(npx openspec status:*)",
+      "Bash(npx openspec validate:*)"
+    ],
+    "ask": [
+      "Bash(git push:*)",
+      "Bash(git -C * push:*)",
+      "Bash(git submodule update --remote:*)",
+      "Bash(scripts/mop update:*)"
+    ],
+    "deny": [
+      "Bash(git push --force:*)",
+      "Bash(git push -f:*)",
+      "Read(./.env)",
+      "Read(./.env.*)",
+      "Read(./**/.env)",
+      "Read(./**/.env.*)"
+    ]
+  }
+}

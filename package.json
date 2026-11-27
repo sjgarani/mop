@@ -1,0 +1,19 @@
+{
+  "name": "mop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Manage Old Project: AI-agent workspace for small changes and bug fixes in existing projects, with knowledge kept in OpenSpec.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.20.0"
+  },
+  "scripts": {
+    "openspec": "openspec",
+    "validate": "openspec validate --all --strict",
+    "test": "bash tests/smoke.sh",
+    "lint": "shellcheck install.sh scripts/mop tests/*.sh .devcontainer/*.sh"
+  },
+  "devDependencies": {
+    "@fission-ai/openspec": "2.2.0"
+  }
+}

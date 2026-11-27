@@ -1,0 +1,5 @@
+# Raw artifacts are not tracked by default (see README.md).
+*
+!.gitignore
+!README.md
+!_template.md
